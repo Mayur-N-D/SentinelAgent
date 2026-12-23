@@ -1,0 +1,249 @@
+import html
+from typing import Any
+import httpx
+from app.core.config import ADMIN_REPORT_RECIPIENT_EMAIL, settings
+from app.models.entities import AIIncidentReport, Incident, Investigation
+
+RESEND_EMAILS_URL = "https://api.resend.com/emails"
+
+
+class EmailConfigurationError(RuntimeError):
+    """Raised when Resend email configuration is missing or invalid."""
+
+
+class EmailDeliveryError(RuntimeError):
+    """Raised when sending an email through the Resend API fails."""
+
+
+def _clean_header_value(value: str) -> str:
+    return " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
+
+
+def _safe_str(value: Any, fallback: str = "N/A") -> str:
+    if value is None or value == "":
+        return fallback
+    return str(value)
+
+
+def _format_list_html(items: list[Any]) -> str:
+    if not items:
+        return "<p><em>None recorded.</em></p>"
+    lis = "".join(f"<li>{html.escape(str(item))}</li>" for item in items)
+    return f"<ul>{lis}</ul>"
+
+
+def _format_list_text(items: list[Any]) -> str:
+    if not items:
+        return "- None recorded."
+    return "\n".join(f"- {item}" for item in items)
+
+
+def build_incident_report_email(
+    incident: Incident,
+    ai_report: AIIncidentReport,
+    investigation: Investigation | None = None,
+) -> tuple[str, str, str]:
+    """Build (subject, html_body, text_body) from saved incident and AI report records."""
+    data = ai_report.report_data if isinstance(ai_report.report_data, dict) else {}
+    severity = _clean_header_value(incident.severity or "unknown").upper()
+    title = _clean_header_value(incident.title or "Untitled Incident")
+    subject = f"[SentinelAgent] [{severity}] Incident Report: {title}"
+
+    created_at = incident.created_at.isoformat() if incident.created_at else "N/A"
+    report_created_at = ai_report.created_at.isoformat() if ai_report.created_at else "N/A"
+
+    supporting_evidence = data.get("supporting_evidence") or []
+    triggered_rules = data.get("triggered_rules") or []
+    mitre_techniques = data.get("relevant_mitre_techniques") or []
+    recommended_steps = data.get("recommended_investigation_steps") or []
+    missing_info = data.get("missing_information") or []
+
+    inv_section_html = ""
+    inv_section_text = ""
+    if investigation is not None:
+        inv_section_html = (
+            "<h2>Investigation Summary</h2>"
+            f"<p>{html.escape(_safe_str(investigation.summary, 'No summary recorded.'))}</p>"
+        )
+        inv_section_text = (
+            "\nINVESTIGATION SUMMARY\n"
+            f"{_safe_str(investigation.summary, 'No summary recorded.')}\n"
+        )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: Arial, sans-serif; color: #111827; line-height: 1.5;">
+  <h1 style="margin-bottom: 4px;">SentinelAgent Incident Report</h1>
+  <p style="color: #4b5563; margin-top: 0;">Automated escalation of saved incident details and AI investigation report.</p>
+
+  <h2>Incident Details</h2>
+  <table style="border-collapse: collapse; width: 100%; max-width: 720px;">
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Incident ID</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(_safe_str(incident.id))}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Title</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(_safe_str(incident.title))}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Severity</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(severity)}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Status</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(_safe_str(incident.status))}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Source IP</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(_safe_str(incident.source_ip))}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Detection Score</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(_safe_str(incident.score))}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Created At</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(created_at)}</td></tr>
+    <tr><td style="padding: 6px 8px; border: 1px solid #d1d5db;"><strong>Details</strong></td><td style="padding: 6px 8px; border: 1px solid #d1d5db;">{html.escape(_safe_str(incident.details, 'No details recorded.'))}</td></tr>
+  </table>
+
+  {inv_section_html}
+
+  <h2>AI Investigation Report</h2>
+  <p style="color: #4b5563; font-size: 13px;">
+    Report ID: {html.escape(_safe_str(ai_report.id))} |
+    Provider: {html.escape(_safe_str(ai_report.provider).upper())} |
+    Model: {html.escape(_safe_str(ai_report.model))} |
+    Generated By: {html.escape(_safe_str(ai_report.created_by))} |
+    Generated At: {html.escape(report_created_at)}
+  </p>
+
+  <h3>Summary</h3>
+  <p>{html.escape(_safe_str(data.get("incident_summary")))}</p>
+
+  <h3>What Happened</h3>
+  <p>{html.escape(_safe_str(data.get("what_happened")))}</p>
+
+  <h3>Supporting Evidence</h3>
+  {_format_list_html(supporting_evidence)}
+
+  <h3>Triggered Rules</h3>
+  {_format_list_html(triggered_rules)}
+
+  <h3>ML Analysis</h3>
+  <p>{html.escape(_safe_str(data.get("ml_analysis")))}</p>
+
+  <h3>Relevant MITRE ATT&amp;CK Techniques</h3>
+  {_format_list_html(mitre_techniques)}
+
+  <h3>Risk Assessment</h3>
+  <p>{html.escape(_safe_str(data.get("risk_assessment")))}</p>
+
+  <h3>Recommended Investigation Steps</h3>
+  {_format_list_html(recommended_steps)}
+
+  <h3>Conclusion</h3>
+  <p>{html.escape(_safe_str(data.get("conclusion")))}</p>
+
+  <h3>Missing Information / Gaps</h3>
+  {_format_list_html(missing_info)}
+</body>
+</html>"""
+
+    text_body = f"""SentinelAgent Incident Report
+=============================
+
+INCIDENT DETAILS
+- Incident ID: {_safe_str(incident.id)}
+- Title: {_safe_str(incident.title)}
+- Severity: {severity}
+- Status: {_safe_str(incident.status)}
+- Source IP: {_safe_str(incident.source_ip)}
+- Detection Score: {_safe_str(incident.score)}
+- Created At: {created_at}
+- Details: {_safe_str(incident.details, 'No details recorded.')}
+{inv_section_text}
+AI INVESTIGATION REPORT
+- Report ID: {_safe_str(ai_report.id)}
+- Provider: {_safe_str(ai_report.provider).upper()}
+- Model: {_safe_str(ai_report.model)}
+- Generated By: {_safe_str(ai_report.created_by)}
+- Generated At: {report_created_at}
+
+Summary:
+{_safe_str(data.get("incident_summary"))}
+
+What Happened:
+{_safe_str(data.get("what_happened"))}
+
+Supporting Evidence:
+{_format_list_text(supporting_evidence)}
+
+Triggered Rules:
+{_format_list_text(triggered_rules)}
+
+ML Analysis:
+{_safe_str(data.get("ml_analysis"))}
+
+Relevant MITRE ATT&CK Techniques:
+{_format_list_text(mitre_techniques)}
+
+Risk Assessment:
+{_safe_str(data.get("risk_assessment"))}
+
+Recommended Investigation Steps:
+{_format_list_text(recommended_steps)}
+
+Conclusion:
+{_safe_str(data.get("conclusion"))}
+
+Missing Information / Gaps:
+{_format_list_text(missing_info)}
+"""
+
+    return subject, html_body, text_body
+
+
+def send_incident_report_email(
+    incident: Incident,
+    ai_report: AIIncidentReport,
+    investigation: Investigation | None = None,
+) -> dict[str, Any]:
+    """Send an incident report email to the hardcoded admin recipient using Resend API."""
+    api_key = (settings.resend_api_key or "").strip()
+    if not api_key:
+        raise EmailConfigurationError("Email service is not configured (RESEND_API_KEY is missing).")
+
+    recipient = (ADMIN_REPORT_RECIPIENT_EMAIL or "").strip()
+    if not recipient or "@" not in recipient:
+        raise EmailConfigurationError("Admin recipient email is not configured on the backend.")
+
+    from_email = (settings.resend_from_email or "SentinelAgent <onboarding@resend.dev>").strip()
+    subject, html_body, text_body = build_incident_report_email(incident, ai_report, investigation)
+
+    payload = {
+        "from": from_email,
+        "to": [recipient],
+        "subject": subject,
+        "html": html_body,
+        "text": text_body,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        response = httpx.post(RESEND_EMAILS_URL, json=payload, headers=headers, timeout=15.0)
+    except httpx.TimeoutException as exc:
+        raise EmailDeliveryError("Email provider timed out while sending the report.") from exc
+    except httpx.HTTPError as exc:
+        raise EmailDeliveryError("Failed to connect to the email provider.") from exc
+
+    if response.status_code >= 400:
+        detail = ""
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                raw_detail = body.get("message") or body.get("error") or ""
+                detail = str(raw_detail)
+        except Exception:
+            detail = ""
+        # Ensure recipient address is never leaked in error messages.
+        detail = detail.replace(recipient, "[admin]").strip()
+        msg = f"Email provider rejected the request (HTTP {response.status_code})"
+        if detail:
+            msg += f": {detail}"
+        raise EmailDeliveryError(msg)
+
+    email_id = None
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            email_id = data.get("id")
+    except Exception:
+        email_id = None
+
+    return {"provider": "resend", "email_id": email_id}

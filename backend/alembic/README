@@ -1,0 +1,2 @@
+SentinelAgent Alembic migration environment. Run from repository root:
+  $env:PYTHONPATH='backend'; alembic -c backend/alembic.ini upgrade head

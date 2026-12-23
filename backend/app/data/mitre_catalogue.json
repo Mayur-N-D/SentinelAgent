@@ -1,0 +1,11 @@
+{
+  "catalogue": "MITRE ATT&CK Enterprise (curated demo references)",
+  "version": "20.1-reference",
+  "techniques": [
+    {"id": "T1110", "name": "Brute Force", "tactic": "Credential Access"},
+    {"id": "T1110.004", "name": "Credential Stuffing", "tactic": "Credential Access"},
+    {"id": "T1078", "name": "Valid Accounts", "tactic": "Initial Access / Persistence"},
+    {"id": "T1021.004", "name": "SSH", "tactic": "Lateral Movement"}
+  ],
+  "note": "Curated local demo mapping; not a complete or automatically synchronized ATT&CK dataset."
+}
